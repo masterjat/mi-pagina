@@ -156,6 +156,10 @@
       </div>
     </div>
   </header>
+  <div id="storage-warning" class="hidden bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 text-xs font-semibold px-4 py-2.5 border-b border-amber-300 dark:border-amber-800">
+    <span id="storage-warning-text"></span>
+  </div>
+
 
   <!-- ==================== CONTENIDO PRINCIPAL ==================== -->
   <main class="max-w-2xl mx-auto px-4 pt-4 space-y-4">
@@ -586,6 +590,28 @@
       </button>
 
       <button
+        onclick="exportBackup()"
+        class="w-full min-h-[52px] px-4 rounded-2xl bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/40 dark:hover:bg-blue-950/70 text-blue-700 dark:text-blue-300 font-bold text-sm flex items-center gap-3 text-left transition"
+      >
+        <i data-lucide="download" class="w-5 h-5 shrink-0"></i>
+        <div>
+          <div>Exportar respaldo</div>
+          <div class="text-[11px] font-normal opacity-80">Guarda tu lista, precios y códigos en un archivo</div>
+        </div>
+      </button>
+
+      <label
+        class="w-full min-h-[52px] px-4 rounded-2xl bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/40 dark:hover:bg-blue-950/70 text-blue-700 dark:text-blue-300 font-bold text-sm flex items-center gap-3 text-left transition cursor-pointer"
+      >
+        <i data-lucide="upload" class="w-5 h-5 shrink-0"></i>
+        <div>
+          <div>Importar respaldo</div>
+          <div class="text-[11px] font-normal opacity-80">Restaura desde un archivo .json guardado</div>
+        </div>
+        <input type="file" accept="application/json,.json" class="hidden" onchange="importBackup(this)" />
+      </label>
+
+      <button
         onclick="uncheckAllItems(); closeMenuModal();"
         class="w-full min-h-[52px] px-4 rounded-2xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 font-bold text-sm flex items-center gap-3 text-left transition"
       >
@@ -694,39 +720,180 @@
     let lastScanTime = 0;
 
     // 3. INICIALIZACIÓN
-    document.addEventListener('DOMContentLoaded', () => {
-      loadState();
+    let stateLoaded = false;   // evita sobrescribir datos guardados antes de terminar de cargar
+    let storageOk = true;
+
+    document.addEventListener('DOMContentLoaded', async () => {
+      await loadState();
+      stateLoaded = true;
       applyTheme(state.theme);
       renderAll();
       lucide.createIcons();
+      checkStorageHealth();
+      // Pedir al navegador que NO borre los datos automáticamente
+      try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
     });
 
-    function loadState() {
+    // Guardar al salir o cambiar de app (por si el navegador cierra la pestaña)
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveState(); });
+    window.addEventListener('pagehide', () => saveState());
+
+    // ---- Capa de almacenamiento doble: localStorage + IndexedDB ----
+    const SNAPSHOT_KEY = 'supercheck_snapshot_v2';
+    const IDB_NAME = 'supercheck_db';
+    const IDB_STORE = 'kv';
+
+    function idbOpen() {
+      return new Promise((resolve, reject) => {
+        try {
+          const req = indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        } catch (e) { reject(e); }
+      });
+    }
+    async function idbGet(key) {
+      const db = await idbOpen();
+      return new Promise((resolve, reject) => {
+        const r = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get(key);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+    }
+    async function idbSet(key, value) {
+      const db = await idbOpen();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(value, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    function buildSnapshot() {
+      return {
+        items: state.items,
+        catalog: state.catalog,
+        budget: state.budget,
+        theme: state.theme,
+        savedAt: Date.now()
+      };
+    }
+
+    function applySnapshot(snap) {
+      state.items = Array.isArray(snap.items) ? snap.items : [];
+      state.catalog = Array.isArray(snap.catalog) && snap.catalog.length ? snap.catalog : [...CHEDRAUI_TICKET_CATALOG];
+      state.budget = parseFloat(snap.budget) || 0;
+      state.theme = snap.theme || state.theme;
+    }
+
+    async function loadState() {
+      state.theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      state.catalog = [...CHEDRAUI_TICKET_CATALOG];
+      let fromLS = null, fromIDB = null;
+
+      try {
+        const raw = localStorage.getItem(SNAPSHOT_KEY);
+        if (raw) fromLS = JSON.parse(raw);
+      } catch (e) { console.warn('localStorage no disponible:', e); }
+
+      try { fromIDB = await idbGet(SNAPSHOT_KEY); } catch (e) { console.warn('IndexedDB no disponible:', e); }
+
+      // Elegir la copia más reciente
+      let best = null;
+      [fromLS, fromIDB].forEach(c => { if (c && (!best || (c.savedAt || 0) > (best.savedAt || 0))) best = c; });
+
+      if (best) {
+        applySnapshot(best);
+        return;
+      }
+
+      // Compatibilidad con la versión anterior (claves v1)
       try {
         const savedItems = localStorage.getItem(STORAGE_KEYS.ITEMS);
         const savedCatalog = localStorage.getItem(STORAGE_KEYS.CATALOG);
         const savedBudget = localStorage.getItem(STORAGE_KEYS.BUDGET);
         const savedTheme = localStorage.getItem(STORAGE_KEYS.THEME);
-
-        state.items = savedItems ? JSON.parse(savedItems) : [];
-        state.catalog = savedCatalog ? JSON.parse(savedCatalog) : [...CHEDRAUI_TICKET_CATALOG];
-        state.budget = savedBudget ? parseFloat(savedBudget) || 0 : 0;
-        state.theme = savedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        if (savedItems || savedCatalog) {
+          applySnapshot({
+            items: savedItems ? JSON.parse(savedItems) : [],
+            catalog: savedCatalog ? JSON.parse(savedCatalog) : [],
+            budget: savedBudget,
+            theme: savedTheme
+          });
+        }
       } catch (e) {
         console.error('Error cargando estado local:', e);
-        state.catalog = [...CHEDRAUI_TICKET_CATALOG];
       }
     }
 
     function saveState() {
+      if (!stateLoaded) return;
+      const snap = buildSnapshot();
+      let lsOk = false;
       try {
-        localStorage.setItem(STORAGE_KEYS.ITEMS, JSON.stringify(state.items));
-        localStorage.setItem(STORAGE_KEYS.CATALOG, JSON.stringify(state.catalog));
-        localStorage.setItem(STORAGE_KEYS.BUDGET, String(state.budget));
-        localStorage.setItem(STORAGE_KEYS.THEME, state.theme);
-      } catch (e) {
-        console.error('Error guardando estado local:', e);
-      }
+        localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snap));
+        lsOk = localStorage.getItem(SNAPSHOT_KEY) !== null;
+      } catch (e) { console.warn('Error guardando en localStorage:', e); }
+      idbSet(SNAPSHOT_KEY, snap).then(() => { /* ok */ }).catch(e => {
+        console.warn('Error guardando en IndexedDB:', e);
+        if (!lsOk) { storageOk = false; showStorageWarning(); }
+      });
+      if (!lsOk && typeof indexedDB === 'undefined') { storageOk = false; showStorageWarning(); }
+    }
+
+    async function checkStorageHealth() {
+      let ls = false, idb = false;
+      try { localStorage.setItem('__t', '1'); ls = localStorage.getItem('__t') === '1'; localStorage.removeItem('__t'); } catch (e) {}
+      try { await idbSet('__t', 1); idb = true; } catch (e) {}
+      if (!ls && !idb) { storageOk = false; showStorageWarning(); }
+      else if (location.protocol === 'file:') { showStorageWarning('Estás abriendo el archivo directo del teléfono (file://). Algunos navegadores no conservan los datos así. Ábrela desde tu página web (https).'); }
+    }
+
+    function showStorageWarning(text) {
+      const el = document.getElementById('storage-warning');
+      if (!el) return;
+      document.getElementById('storage-warning-text').textContent = text ||
+        'Este navegador no está guardando tus datos (modo privado, vista previa de GitHub o archivo local). Abre la app desde tu página https normal y usa Exportar respaldo para no perder nada.';
+      el.classList.remove('hidden');
+    }
+
+    // ---- Respaldo manual (exportar / importar) ----
+    function exportBackup() {
+      const data = JSON.stringify(buildSnapshot(), null, 2);
+      const blob = new Blob([data], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const d = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `supercheck-respaldo-${d}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      showToast('Respaldo exportado', 'success');
+    }
+
+    function importBackup(input) {
+      const file = input.files && input.files[0];
+      input.value = '';
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const snap = JSON.parse(reader.result);
+          if (!snap || (!Array.isArray(snap.items) && !Array.isArray(snap.catalog))) throw new Error('formato');
+          applySnapshot(snap);
+          saveState();
+          renderAll();
+          closeMenuModal();
+          showToast(`Respaldo importado: ${state.items.length} artículos`, 'success');
+        } catch (e) {
+          showToast('El archivo no es un respaldo válido', 'error');
+        }
+      };
+      reader.readAsText(file);
     }
 
     // 4. TEMA CLARO / OSCURO
